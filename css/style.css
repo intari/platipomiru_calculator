@@ -79,6 +79,12 @@ header p {
     color: var(--danger);
 }
 
+/* Курс взят из кэша (data/rates.json), а не из живого источника */
+.status-badge.warn {
+    background: rgba(251, 191, 36, 0.15);
+    color: #fbbf24;
+}
+
 @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.5; }

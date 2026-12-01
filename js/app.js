@@ -16,12 +16,22 @@ const TABLE_AMOUNTS_EUR = [5, 10, 15, 20, 30, 50, 100];
 const TABLE_AMOUNTS_USD = [5, 10, 15, 20, 30, 50, 100];
 
 // ============================================================
-// Загрузка курсов ЦБ РФ (CORS-friendly зеркало)
+// Загрузка курсов ЦБ РФ
+//
+// Два источника, в порядке приоритета:
+//   1. cbr-xml-daily.ru — живое зеркало ЦБ (свежий курс, но без CORS-гарантий)
+//   2. data/rates.json — кэш в репозитории, обновляется GitHub Actions раз в сутки
+//
+// Второй источник важен: без него при недоступности зеркала (а оно, по
+// замерам, флапает) сайт показывал бы курс полугодовой давности, выглядя
+// при этом как рабочий.
 // ============================================================
 async function loadCBRRates() {
     const statusEl = document.getElementById('rate-status');
+
+    // --- Источник 1: живое зеркало ЦБ ---
     try {
-        const resp = await fetch('https://www.cbr-xml-daily.ru/daily_json.js');
+        const resp = await fetch('https://www.cbr-xml-daily.ru/daily_json.js', { cache: 'no-store' });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
 
@@ -31,34 +41,62 @@ async function loadCBRRates() {
 
         if (!usd || !eur) throw new Error('USD/EUR not found in response');
 
-        STATE.cbrUsd = usd;
-        STATE.cbrEur = eur;
-        STATE.cbrDate = date;
-        STATE.loaded = true;
-
-        document.getElementById('cbr-usd').textContent = usd.toFixed(4);
-        document.getElementById('cbr-eur').textContent = eur.toFixed(4);
-        document.getElementById('cbr-eurusd').textContent = (eur / usd).toFixed(4);
-        document.getElementById('cbr-date').textContent = new Date(date).toLocaleDateString('ru-RU');
-
-        statusEl.textContent = `Курсы ЦБ загружены: ${new Date(date).toLocaleDateString('ru-RU')}`;
-        statusEl.className = 'status-badge ok';
-
-        recalcAll();
+        applyRates(usd, eur, date, 'ЦБ РФ (онлайн)', statusEl, 'ok');
+        return;
     } catch (err) {
-        console.error('CBR load failed:', err);
-        statusEl.textContent = 'Не удалось загрузить курсы ЦБ. Используются значения по умолчанию.';
-        statusEl.className = 'status-badge error';
-        // Fallback
-        STATE.cbrUsd = 71.5532;
-        STATE.cbrEur = 86.2499;
-        STATE.cbrDate = new Date().toISOString();
-        STATE.loaded = true;
-        document.getElementById('cbr-usd').textContent = STATE.cbrUsd.toFixed(4);
-        document.getElementById('cbr-eur').textContent = STATE.cbrEur.toFixed(4);
-        document.getElementById('cbr-eurusd').textContent = (STATE.cbrEur / STATE.cbrUsd).toFixed(4);
-        recalcAll();
+        console.warn('cbr-xml-daily.ru недоступен, пробуем кэш data/rates.json:', err.message);
     }
+
+    // --- Источник 2: кэш из репозитория ---
+    try {
+        const resp = await fetch('data/rates.json', { cache: 'no-store' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+
+        if (!data.usd || !data.eur) throw new Error('USD/EUR not found in rates.json');
+
+        const label = data.date
+            ? `кэш от ${new Date(data.date).toLocaleDateString('ru-RU')}`
+            : 'кэш';
+        applyRates(data.usd, data.eur, data.date, label, statusEl, 'warn');
+        return;
+    } catch (err) {
+        console.error('Кэш data/rates.json также недоступен:', err.message);
+    }
+
+    // --- Оба источника недоступны ---
+    statusEl.textContent = 'Не удалось загрузить курсы ЦБ. Курс не рассчитан — проверьте соединение.';
+    statusEl.className = 'status-badge error';
+    STATE.loaded = false;
+    ['cbr-usd', 'cbr-eur', 'cbr-eurusd', 'cbr-date'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '—';
+    });
+}
+
+// Применяет курс к STATE и DOM. Вынесено отдельно, чтобы оба источника
+// использовали одну и ту же отрисовку без дублирования.
+function applyRates(usd, eur, date, sourceLabel, statusEl, statusClass) {
+    STATE.cbrUsd = usd;
+    STATE.cbrEur = eur;
+    STATE.cbrDate = date;
+    STATE.loaded = true;
+
+    document.getElementById('cbr-usd').textContent = usd.toFixed(4);
+    document.getElementById('cbr-eur').textContent = eur.toFixed(4);
+    document.getElementById('cbr-eurusd').textContent = (eur / usd).toFixed(4);
+
+    const dateEl = document.getElementById('cbr-date');
+    if (dateEl) {
+        dateEl.textContent = date
+            ? new Date(date).toLocaleDateString('ru-RU')
+            : '—';
+    }
+
+    statusEl.textContent = `Курс: ${sourceLabel}`;
+    statusEl.className = 'status-badge ' + statusClass;
+
+    recalcAll();
 }
 
 // ============================================================
@@ -387,6 +425,16 @@ function renderCharts() {
 // ============================================================
 function recalcAll() {
     readParams();
+
+    // Без курса ЦБ рассчитывать нечего: все таблицы считаются от cbrEur/cbrUsd.
+    // Раньше здесь подставлялся хардкод июня (71.5532 / 86.2499) — из-за этого
+    // при недоступности источника сайт показывал неверные цифры как верные.
+    // Теперь, если оба источника недоступны, честно пишем «нет данных».
+    if (!STATE.loaded || !STATE.cbrEur || !STATE.cbrUsd) {
+        renderNoRate();
+        return;
+    }
+
     renderTopupEUR();
     renderPayEUR();
     renderPayUSD();
@@ -394,6 +442,20 @@ function recalcAll() {
     renderStrategy();
     renderCharts();
     setupCustomCalcs();
+}
+
+// Заполняет таблицы заглушкой, когда курса нет ни из одного источника.
+function renderNoRate() {
+    const targets = [
+        'tbody-eur-topup', 'tbody-eur-pay', 'tbody-usd-pay', 'tbody-compare'
+    ];
+    for (const id of targets) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.innerHTML = `<tr><td colspan="6" style="text-align:center;opacity:.6">
+            Курс ЦБ недоступен — расчёт невозможен
+        </td></tr>`;
+    }
 }
 
 // ============================================================

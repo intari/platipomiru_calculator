@@ -2,8 +2,15 @@ name: Update CBR Rates Daily
 
 on:
   schedule:
-    - cron: '0 5 * * *'  # 08:00 MSK (UTC+3)
+    # ЦБ публикует курс около 11:30 MSK (08:30 UTC).
+    # Ставим 09:00 UTC = 12:00 MSK — после публикации, с запасом.
+    - cron: '0 9 * * *'
   workflow_dispatch:
+
+# Не запускать два обновления одновременно и не плодить лишние прогоны в очереди.
+concurrency:
+  group: update-rates
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -13,16 +20,117 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch and extract CBR rates
+      - name: Fetch and validate CBR rates
+        id: fetch
         run: |
-          curl -s "https://www.cbr-xml-daily.ru/daily_json.js" | \
-            jq -r '{date: .Date[:10], usd: .Valute.USD.Value, eur: .Valute.EUR.Value, source: "cbr.ru"}' \
-            > data/rates.json
+          set -euo pipefail
+          mkdir -p data
 
-      - name: Commit and push
+          # cbr-xml-daily.ru — CORS-зеркало cbr.ru. Периодически отдаёт
+          # таймауты и пустые ответы (в замерах 2026-12-01 — 1 успех из 6).
+          # Поэтому: ретраи с backoff + валидация JSON до записи в репозиторий.
+          for attempt in $(seq 1 10); do
+            echo "── попытка $attempt ──"
+            if curl -fsS --max-time 30 \
+                 --retry 3 --retry-delay 2 --retry-all-errors \
+                 "https://www.cbr-xml-daily.ru/daily_json.js" -o /tmp/cbr.json 2>/dev/null \
+               && jq -e '.Date and .Valute.USD.Value and .Valute.EUR.Value' /tmp/cbr.json >/dev/null 2>&1
+            then
+              jq -r '{date: .Date[:10], usd: .Valute.USD.Value, eur: .Valute.EUR.Value, source: "cbr.ru"}' \
+                /tmp/cbr.json > /tmp/rates.new.json
+              echo "получено: $(jq -c . /tmp/rates.new.json)"
+              echo "ok=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep $(( attempt * 3 ))
+          done
+
+          echo "::error::Не удалось получить валидный курс ЦБ после 10 попыток"
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+          exit 1
+
+      - name: Check against existing file
+        id: cmp
         run: |
-          git config user.name "github-actions[bot]"
+          set -euo pipefail
+          if [ ! -f data/rates.json ]; then
+            echo "rates.json отсутствует — записываем"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            cp /tmp/rates.new.json data/rates.json
+            exit 0
+          fi
+
+          # Сравниваем ТОЛЬКО смысловые поля, игнорируя форматирование
+          # и порядок ключей. Иначе ежедневный прогон создаёт коммит
+          # при идентичных данных (так накопилось 124 пустых коммита).
+          OLD=$(jq -cS '{date, usd, eur}' data/rates.json)
+          NEW=$(jq -cS '{date, usd, eur}' /tmp/rates.new.json)
+
+          echo "старое: $OLD"
+          echo "новое:  $NEW"
+
+          if [ "$OLD" = "$NEW" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Данные не изменились — коммит не создаётся."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            cp /tmp/rates.new.json data/rates.json
+          fi
+
+      - name: Sanity check before commit
+        if: steps.cmp.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          # Защита от «усохшего» или битого файла: курс должен быть
+          # правдоподобным и дата не должна быть в будущем.
+          python3 - <<'PY'
+          import json, sys
+          from datetime import date, timedelta
+
+          d = json.load(open("data/rates.json"))
+          usd, eur, dt = d["usd"], d["eur"], d["date"]
+
+          errors = []
+          if not (20 < usd < 300):   errors.append(f"USD вне разумных границ: {usd}")
+          if not (20 < eur < 400):   errors.append(f"EUR вне разумных границ: {eur}")
+          if not (0.7 < eur/usd < 2.5): errors.append(f"EUR/USD неправдоподобен: {eur/usd:.3f}")
+
+          y, m, dd = map(int, dt.split("-"))
+          if date(y, m, dd) > date.today() + timedelta(days=1):
+              errors.append(f"дата в будущем: {dt}")
+
+          if errors:
+              for e in errors: print(f"::error::{e}")
+              sys.exit(1)
+          print(f"OK: {dt} USD={usd} EUR={eur} EUR/USD={eur/usd:.4f}")
+          PY
+
+      - name: Commit and push on real change
+        if: steps.cmp.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/rates.json .github/workflows/update-rates.yml
-          git diff --cached --quiet || git commit -m "Update CBR rates: $(date -u +%Y-%m-%d)"
+          git add data/rates.json
+          if git diff --cached --quiet; then
+            echo "Нечего коммитить."
+            exit 0
+          fi
+          git commit -m "Update CBR rates: $(jq -r .date data/rates.json) [skip ci]"
           git push
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### CBR rates"
+            echo ""
+            echo "- получено: \`${{ steps.fetch.outputs.ok }}\`"
+            echo "- изменилось: \`${{ steps.cmp.outputs.changed }}\`"
+            echo ""
+            if [ -f data/rates.json ]; then
+              echo '```json'
+              jq . data/rates.json
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
